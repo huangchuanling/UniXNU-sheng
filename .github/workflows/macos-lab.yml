@@ -47,7 +47,7 @@ jobs:
 
   images:
     if: ${{ !inputs.export_build_inputs }}
-    runs-on: xcode-27
+    runs-on: macos-26
     timeout-minutes: 360
     env:
       UNIXNU_IPSW_JOBS: 16
@@ -134,6 +134,34 @@ jobs:
           echo "DEVELOPER_DIR=$XCODE_DEV" >> "$GITHUB_ENV"
           DEVELOPER_DIR="$XCODE_DEV" xcodebuild -version
           DEVELOPER_DIR="$XCODE_DEV" xcrun --sdk iphoneos --show-sdk-version
+
+      - name: Free disk space
+        run: |
+          echo "Free space before:"
+          df -h /
+          ACTIVE_XCODE=$(printf '%s\n' "$DEVELOPER_DIR" | sed -E 's#(/Applications/[^/]+\.app)/.*#\1#')
+          ACTIVE_REAL=$(realpath "$ACTIVE_XCODE" 2>/dev/null || printf '%s\n' "$ACTIVE_XCODE")
+          echo "Keeping Xcode: $ACTIVE_XCODE ($ACTIVE_REAL)"
+          for app in /Applications/Xcode*.app; do
+            [ -e "$app" ] || continue
+            app_real=$(realpath "$app" 2>/dev/null || printf '%s\n' "$app")
+            if [ "$app_real" != "$ACTIVE_REAL" ]; then
+              echo "Removing $app"
+              sudo rm -rf "$app" || true
+            fi
+          done
+          sudo rm -rf /Library/Developer/CoreSimulator/Volumes/* \
+                      /Library/Developer/CoreSimulator/Profiles/Runtimes/* \
+                      /Library/Developer/CoreSimulator/Images/* 2>/dev/null || true
+          rm -rf "$HOME/Library/Developer/Xcode/DerivedData" \
+                 "$HOME/Library/Developer/CoreSimulator" \
+                 "$HOME/Library/Caches/Homebrew" 2>/dev/null || true
+          sudo rm -rf /Users/runner/hostedtoolcache/go /Users/runner/hostedtoolcache/Ruby \
+                      /Users/runner/hostedtoolcache/PyPy /Users/runner/hostedtoolcache/CodeQL \
+                      "/Applications/Google Chrome.app" "/Applications/Google Chrome for Testing.app" \
+                      /Applications/Firefox.app "/Applications/Microsoft Edge.app" 2>/dev/null || true
+          echo "Free space after:"
+          df -h /
 
       - name: Restore build inputs
         id: build-cache
