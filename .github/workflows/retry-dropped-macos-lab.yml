@@ -1,0 +1,83 @@
+name: Retry dropped macOS lab jobs
+
+# GitHub-hosted macOS runners are short on capacity. A macOS job that cannot
+# acquire a runner is cancelled by the platform after ~15 minutes with zero
+# steps and no runner name. This workflow re-queues only those dropped jobs so
+# the queue keeps trying around the clock. A job that actually started and
+# failed is never retried here.
+
+on:
+  workflow_run:
+    workflows: ["sheng macOS lab"]
+    types: [completed]
+  schedule:
+    - cron: "7,27,47 * * * *"
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/retry-dropped-macos-lab.yml"
+  workflow_dispatch:
+
+permissions:
+  actions: write
+  contents: read
+
+concurrency:
+  group: retry-dropped-macos-lab
+  cancel-in-progress: false
+
+jobs:
+  retry:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Re-queue macOS lab when no runner was assigned
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          MAX_ATTEMPTS: "45"
+        run: |
+          set -euo pipefail
+          run_id=$(gh run list --repo "$REPO" --workflow macos-lab.yml --limit 1 \
+            --json databaseId -q '.[0].databaseId')
+          echo "latest sheng macOS lab run: $run_id"
+
+          read -r status conclusion attempt <<<"$(gh api "repos/$REPO/actions/runs/$run_id" \
+            --jq '.status + " " + (.conclusion // "none") + " " + (.run_attempt | tostring)')"
+          echo "run $run_id: status=$status conclusion=$conclusion attempt=$attempt"
+
+          if [ "$status" != "completed" ]; then
+            echo "run is still active; nothing to do"
+            exit 0
+          fi
+          if [ "$conclusion" != "failure" ]; then
+            echo "conclusion=$conclusion; not a dropped-run failure"
+            exit 0
+          fi
+          if [ "$attempt" -ge "$MAX_ATTEMPTS" ]; then
+            echo "attempt limit $MAX_ATTEMPTS reached; stopping retries"
+            exit 0
+          fi
+
+          jobs=$(gh api "repos/$REPO/actions/runs/$run_id/jobs")
+          job_id=$(echo "$jobs" | jq -r '.jobs[] | select(.name == "images") | .id' | head -n 1)
+          if [ -z "$job_id" ]; then
+            echo "no images job found; nothing to retry"
+            exit 0
+          fi
+
+          line=$(echo "$jobs" | jq -r --argjson id "$job_id" \
+            '.jobs[] | select(.id == $id)
+             | (.conclusion // "") + "|" + (.runner_name // "") + "|" + (((.steps // []) | length) | tostring)')
+          IFS='|' read -r jconcl jrunner jsteps <<<"$line"
+          echo "images job $job_id: conclusion=$jconcl runner='$jrunner' steps=$jsteps"
+
+          if [ "$jconcl" != "cancelled" ] || [ "$jsteps" != "0" ] || [ -n "$jrunner" ]; then
+            echo "images job was not dropped by the platform; not retrying"
+            exit 0
+          fi
+
+          echo "images job was dropped without a runner; requesting a re-run (attempt $((attempt + 1)))"
+          gh run rerun "$run_id" --repo "$REPO" --job "$job_id" \
+            || gh run rerun "$run_id" --repo "$REPO" --failed
+          echo "re-run requested"
